@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows / Linux temp files
+Thumbs.db
+Desktop.ini
+*~
+
+# Editors & IDEs
+.vscode/
+.idea/
+.zed/
+*.swp
+*.swo
+
+# Local logs, env, and secrets
+*.log
+.env
+.env.*
+*.pem
+*.key

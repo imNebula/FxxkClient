@@ -1,0 +1,16 @@
+[package]
+name = "fxxk-client"
+version = "0.1.0"
+edition = "2021"
+description = "Local SOCKS5 proxy that fragments the first TLS ClientHello into multiple TLS records"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "1"
