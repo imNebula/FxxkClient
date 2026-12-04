@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -42,7 +42,7 @@ const POOL_MAX_PER_SERVER: usize = 4;
 
 // After a transport failure a server is moved to the end of the try order
 // for this long, so a blocked port 853 costs the timeout once, not per lookup.
-const SERVER_PENALTY_MS: u64 = 60_000;
+const SERVER_PENALTY_SECS: u32 = 60;
 
 // All resolver addresses are numeric on purpose: bootstrap never calls the
 // system resolver. The TLS/HTTP hostname is still sent as SNI and used for
@@ -353,26 +353,33 @@ async fn lookup_uncached(host: &str) -> Result<(Vec<IpAddr>, u64), LookupError> 
 // that just failed to the back of the list for SERVER_PENALTY_MS.
 
 static LAST_GOOD: AtomicUsize = AtomicUsize::new(0);
-static FAIL_UNTIL: [AtomicU64; SERVER_COUNT] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
+// Uses AtomicU32 (seconds since startup) for full compatibility with 32-bit
+// targets that lack 64-bit atomics (e.g. ARMv6).
+static FAIL_UNTIL: [AtomicU32; SERVER_COUNT] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
 ];
 static QUERY_ID: AtomicU16 = AtomicU16::new(0x4f91);
 
-fn now_ms() -> u64 {
+fn now_secs() -> u32 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs()
+        .min(u32::MAX as u64 - 1) as u32
+        + 1
 }
 
 fn server_order() -> [usize; SERVER_COUNT] {
-    server_order_at(now_ms(), LAST_GOOD.load(Ordering::Relaxed))
+    server_order_at(now_secs(), LAST_GOOD.load(Ordering::Relaxed))
 }
 
-fn server_order_at(now: u64, last_good: usize) -> [usize; SERVER_COUNT] {
+fn server_order_at(now: u32, last_good: usize) -> [usize; SERVER_COUNT] {
     let first = last_good % SERVER_COUNT;
     let mut order = [0usize; SERVER_COUNT];
     let mut head = 0;
@@ -428,7 +435,10 @@ async fn exchange(template: &[u8]) -> io::Result<Vec<u8>> {
                 ))
             }
             Err(error) => {
-                FAIL_UNTIL[index].store(now_ms() + SERVER_PENALTY_MS, Ordering::Relaxed);
+                FAIL_UNTIL[index].store(
+                    now_secs().saturating_add(SERVER_PENALTY_SECS),
+                    Ordering::Relaxed,
+                );
                 errors.push(format!("{label}: {error}"))
             }
         }
