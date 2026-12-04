@@ -131,6 +131,7 @@ fn render_unit(exec: &str, args: &[String], privileged_port: bool) -> io::Result
          {exec_start}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
+         LimitNOFILE=16384\n\
          NoNewPrivileges=yes\n\
          PrivateTmp=yes\n\
          ProtectSystem=strict\n\
@@ -200,6 +201,7 @@ mod tests {
         ));
         assert!(unit.contains("After=network-online.target"));
         assert!(unit.contains("Restart=on-failure"));
+        assert!(unit.contains("LimitNOFILE=16384"));
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("CapabilityBoundingSet=\n"));

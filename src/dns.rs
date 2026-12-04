@@ -1,32 +1,45 @@
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{ClientConfig, RootCertStore};
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, lookup_host};
+use tokio::sync::watch;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 const DOT_PORT: u16 = 853;
 const DOH_PORT: u16 = 443;
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
-/// Read timeout used on a pooled (reused) TLS connection. A server that
-/// silently dropped an idle connection must not cost the full DNS_TIMEOUT.
+/// Timeout used on a pooled (reused) TLS connection. A server that silently
+/// dropped an idle connection must not cost the full DNS_TIMEOUT.
 const REUSED_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_DNS_PACKET: usize = 4096;
 const MAX_DOH_HEADER: usize = 16 * 1024;
 const MAX_DOH_BODY: usize = 64 * 1024;
 
 // Cache policy. TTLs from the answer are clamped to [MIN, MAX]; negative
-// answers (NXDOMAIN / no address) are cached for NEGATIVE_TTL.
+// answers (NXDOMAIN / no address) are cached for NEGATIVE_TTL. Positive
+// entries support Stale-While-Revalidate: after 80% of TTL (and up to
+// STALE_GRACE past TTL), hits return immediately while a background task
+// refreshes the entry.
 const CACHE_MIN_TTL: u64 = 60;
 const CACHE_MAX_TTL: u64 = 3600;
 const NEGATIVE_TTL: u64 = 30;
+const STALE_GRACE: Duration = Duration::from_secs(60);
 const CACHE_MAX_ENTRIES: usize = 4096;
+
 // A pooled TLS connection older than this (idle) is discarded rather than
 // reused; public resolvers close idle sessions after a few seconds.
 const POOL_MAX_IDLE: Duration = Duration::from_secs(10);
 const POOL_MAX_PER_SERVER: usize = 4;
+
 // After a transport failure a server is moved to the end of the try order
 // for this long, so a blocked port 853 costs the timeout once, not per lookup.
 const SERVER_PENALTY_MS: u64 = 60_000;
@@ -51,7 +64,7 @@ const RCODE_NXDOMAIN: u16 = 3;
 
 static USE_SYSTEM_DNS: AtomicBool = AtomicBool::new(false);
 
-/// Switch to the operating-system resolver (getaddrinfo) instead of
+/// Switch to the operating-system resolver (`getaddrinfo`) instead of
 /// encrypted DNS. Called once before starting the proxy loop.
 pub fn use_system_dns(enabled: bool) {
     USE_SYSTEM_DNS.store(enabled, Ordering::Relaxed);
@@ -66,121 +79,137 @@ type Lookup = Result<Arc<Vec<IpAddr>>, (ErrorKind, String)>;
 
 struct CacheEntry {
     result: Lookup,
+    refresh_after: Instant,
     expires: Instant,
 }
 
-#[derive(Default)]
-struct Pending {
-    done: Mutex<Option<Lookup>>,
-    ready: Condvar,
+fn cache() -> &'static RwLock<HashMap<String, CacheEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, CacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-#[derive(Default)]
-struct State {
-    cache: HashMap<String, CacheEntry>,
-    inflight: HashMap<String, Arc<Pending>>,
+fn inflight() -> &'static Mutex<HashMap<String, watch::Receiver<Option<Lookup>>>> {
+    static INFLIGHT: OnceLock<Mutex<HashMap<String, watch::Receiver<Option<Lookup>>>>> =
+        OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn state() -> &'static Mutex<State> {
-    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(State::default()))
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Ensures an in-flight single-flight entry is always removed and all waiters
-/// are woken even if the lookup thread unwinds due to a panic.
-struct InflightGuard<'a> {
-    key: &'a str,
-    pending: Arc<Pending>,
-    finished: bool,
+fn read_cache() -> std::sync::RwLockReadGuard<'static, HashMap<String, CacheEntry>> {
+    cache()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-impl<'a> InflightGuard<'a> {
-    fn finish(mut self, result: Lookup, ttl: Option<u64>) -> Lookup {
-        self.finished = true;
+fn write_cache() -> std::sync::RwLockWriteGuard<'static, HashMap<String, CacheEntry>> {
+    cache()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Ensures an in-flight single-flight entry is always removed even if the
+/// spawned lookup task panics or is cancelled.
+struct InflightGuard {
+    key: String,
+    tx: Option<watch::Sender<Option<Lookup>>>,
+}
+
+impl InflightGuard {
+    fn finish(mut self, result: Lookup, ttl: Option<u64>, positive: bool) {
         {
-            let mut guard = lock(state());
-            guard.inflight.remove(self.key);
-            if let Some(ttl) = ttl {
-                insert_cache(
-                    &mut guard.cache,
-                    self.key,
-                    result.clone(),
-                    Instant::now() + Duration::from_secs(ttl),
-                    Instant::now(),
-                );
-            }
+            let mut map = lock_mutex(inflight());
+            map.remove(&self.key);
         }
-        *lock(&self.pending.done) = Some(result.clone());
-        self.pending.ready.notify_all();
-        result
+        if let Some(ttl) = ttl {
+            let now = Instant::now();
+            let (refresh_after, expires) = if positive {
+                let soft = Duration::from_secs((ttl * 4 / 5).max(1));
+                (now + soft, now + Duration::from_secs(ttl) + STALE_GRACE)
+            } else {
+                let hard = now + Duration::from_secs(ttl);
+                (hard, hard)
+            };
+            let mut map = write_cache();
+            insert_cache(&mut map, &self.key, result.clone(), refresh_after, expires, now);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
     }
 }
 
-impl Drop for InflightGuard<'_> {
+impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if self.finished {
-            return;
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut map = lock_mutex(inflight());
+                map.remove(&self.key);
+            }
+            let _ = tx.send(Some(Err((
+                ErrorKind::Other,
+                "DNS lookup aborted".to_owned(),
+            ))));
         }
-        {
-            let mut guard = lock(state());
-            guard.inflight.remove(self.key);
-        }
-        let fallback = Err((ErrorKind::Other, "DNS lookup panicked".to_owned()));
-        *lock(&self.pending.done) = Some(fallback);
-        self.pending.ready.notify_all();
     }
 }
 
 fn insert_cache(
-    cache: &mut HashMap<String, CacheEntry>,
+    map: &mut HashMap<String, CacheEntry>,
     key: &str,
     result: Lookup,
+    refresh_after: Instant,
     expires: Instant,
     now: Instant,
 ) {
-    if cache.len() >= CACHE_MAX_ENTRIES && !cache.contains_key(key) {
-        cache.retain(|_, entry| entry.expires > now);
-        if cache.len() >= CACHE_MAX_ENTRIES {
+    if map.len() >= CACHE_MAX_ENTRIES && !map.contains_key(key) {
+        map.retain(|_, entry| entry.expires > now);
+        if map.len() >= CACHE_MAX_ENTRIES {
             // Evict roughly the oldest-expiring 25% instead of clearing the
             // entire cache and triggering a stampede.
-            let mut expiries: Vec<Instant> = cache.values().map(|entry| entry.expires).collect();
+            let mut expiries: Vec<Instant> = map.values().map(|entry| entry.expires).collect();
             let evict_count = (expiries.len() / 4).max(1);
             let (_, cutoff, _) = expiries.select_nth_unstable(evict_count - 1);
             let cutoff = *cutoff;
-            cache.retain(|_, entry| entry.expires > cutoff);
-            if cache.len() >= CACHE_MAX_ENTRIES {
+            map.retain(|_, entry| entry.expires > cutoff);
+            if map.len() >= CACHE_MAX_ENTRIES {
                 let target = CACHE_MAX_ENTRIES.saturating_sub(evict_count);
-                let keys_to_remove: Vec<String> = cache
+                let keys_to_remove: Vec<String> = map
                     .keys()
-                    .take(cache.len().saturating_sub(target))
+                    .take(map.len().saturating_sub(target))
                     .cloned()
                     .collect();
                 for k in keys_to_remove {
-                    cache.remove(&k);
+                    map.remove(&k);
                 }
             }
         }
     }
-    cache.insert(key.to_owned(), CacheEntry { result, expires });
+    map.insert(
+        key.to_owned(),
+        CacheEntry {
+            result,
+            refresh_after,
+            expires,
+        },
+    );
 }
 
 impl Resolver {
-    pub fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    pub async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         // Some SOCKS clients send a literal IP as a domain name.
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
         if USE_SYSTEM_DNS.load(Ordering::Relaxed) {
-            return (host, port).to_socket_addrs().map(|a| a.collect());
+            return lookup_host((host, port)).await.map(|addrs| addrs.collect());
         }
         let key = normalize_host(host);
-        let lookup = cached_or_coalesced(&key);
+        let lookup = cached_or_coalesced(key.as_ref()).await;
         match lookup {
             Ok(addresses) => Ok(addresses
                 .iter()
@@ -191,54 +220,78 @@ impl Resolver {
     }
 }
 
-fn normalize_host(host: &str) -> String {
-    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+/// Zero-allocation fast path when `host` is already lowercase without a
+/// trailing dot (the overwhelming majority of SOCKS5 requests).
+fn normalize_host(host: &str) -> Cow<'_, str> {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
-fn cached_or_coalesced(key: &str) -> Lookup {
-    let pending = {
-        let mut guard = lock(state());
-        let now = Instant::now();
-        if let Some(entry) = guard.cache.get(key) {
+async fn cached_or_coalesced(key: &str) -> Lookup {
+    // Fast path: concurrent read lock, zero heap allocation on hit.
+    let now = Instant::now();
+    let hit = {
+        let map = read_cache();
+        map.get(key).and_then(|entry| {
             if entry.expires > now {
-                return entry.result.clone();
+                Some((entry.result.clone(), now >= entry.refresh_after))
+            } else {
+                None
             }
+        })
+    };
+
+    if let Some((result, needs_refresh)) = hit {
+        if needs_refresh {
+            // Stale-While-Revalidate: return cached answer immediately and
+            // refresh in the background without blocking the caller.
+            let _ = start_or_join_inflight(key);
         }
-        if let Some(pending) = guard.inflight.get(key) {
-            // Someone is already resolving this name: wait for its answer
-            // instead of opening another encrypted DNS connection.
-            let pending = Arc::clone(pending);
-            drop(guard);
-            let mut done = lock(&pending.done);
-            while done.is_none() {
-                done = pending
-                    .ready
-                    .wait(done)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+        return result;
+    }
+
+    let mut rx = start_or_join_inflight(key);
+    let result = match rx.wait_for(|value| value.is_some()).await {
+        Ok(value) => value.clone().expect("checked above"),
+        Err(_) => Err((ErrorKind::Other, "DNS lookup cancelled".to_owned())),
+    };
+    result
+}
+
+/// Joins an existing in-flight lookup for `key` or spawns a detached task so
+/// cancelling one client connection does not abort shared DNS resolution for
+/// other waiters.
+fn start_or_join_inflight(key: &str) -> watch::Receiver<Option<Lookup>> {
+    let mut map = lock_mutex(inflight());
+    if let Some(existing) = map.get(key) {
+        return existing.clone();
+    }
+    let (tx, rx) = watch::channel(None);
+    let owned_key = key.to_owned();
+    map.insert(owned_key.clone(), rx.clone());
+    drop(map);
+
+    tokio::spawn(async move {
+        let guard = InflightGuard {
+            key: owned_key.clone(),
+            tx: Some(tx),
+        };
+        let (result, ttl, positive) = match lookup_uncached(&owned_key).await {
+            Ok((addresses, ttl)) => (Ok(Arc::new(addresses)), Some(ttl), true),
+            Err(LookupError::Negative(message)) => {
+                (Err((ErrorKind::NotFound, message)), Some(NEGATIVE_TTL), false)
             }
-            return done.clone().expect("checked above");
-        }
-        let pending = Arc::new(Pending::default());
-        guard.inflight.insert(key.to_owned(), Arc::clone(&pending));
-        pending
-    };
+            // Transport failures are not cached; coalescing still applies.
+            Err(LookupError::Transport(message)) => (Err((ErrorKind::Other, message)), None, false),
+        };
+        guard.finish(result, ttl, positive);
+    });
 
-    let guard = InflightGuard {
-        key,
-        pending,
-        finished: false,
-    };
-
-    let (result, ttl) = match lookup_uncached(key) {
-        Ok((addresses, ttl)) => (Ok(Arc::new(addresses)), Some(ttl)),
-        Err(LookupError::Negative(message)) => {
-            (Err((ErrorKind::NotFound, message)), Some(NEGATIVE_TTL))
-        }
-        // Transport failures are not cached; coalescing still applies.
-        Err(LookupError::Transport(message)) => (Err((ErrorKind::Other, message)), None),
-    };
-
-    guard.finish(result, ttl)
+    rx
 }
 
 enum LookupError {
@@ -248,16 +301,16 @@ enum LookupError {
     Transport(String),
 }
 
-fn lookup_uncached(host: &str) -> Result<(Vec<IpAddr>, u64), LookupError> {
+async fn lookup_uncached(host: &str) -> Result<(Vec<IpAddr>, u64), LookupError> {
     let mut errors = Vec::new();
     // Prefer IPv4 because it avoids an unnecessary second encrypted DNS
-    // transaction on networks where IPv6 is unavailable. AAAA is used
-    // when A has no usable answer.
+    // transaction on networks where IPv6 is unavailable. AAAA is used when A
+    // has no usable answer.
     let mut transport_failed = false;
     for query_type in [1u16, 28u16] {
         let query = build_query(host, query_type)
             .map_err(|error| LookupError::Negative(error.to_string()))?;
-        match exchange(&query) {
+        match exchange(&query).await {
             Ok(packet) => match parse_answer(&packet) {
                 Ok(answer) if answer.rcode == RCODE_NXDOMAIN => {
                     // NXDOMAIN applies to every record type: stop here.
@@ -340,7 +393,7 @@ fn server_order_at(now: u64, last_good: usize) -> [usize; SERVER_COUNT] {
     order
 }
 
-fn exchange(template: &[u8]) -> io::Result<Vec<u8>> {
+async fn exchange(template: &[u8]) -> io::Result<Vec<u8>> {
     let mut query = template.to_vec();
     let id = QUERY_ID.fetch_add(0x9e37, Ordering::Relaxed);
     query[..2].copy_from_slice(&id.to_be_bytes());
@@ -351,13 +404,13 @@ fn exchange(template: &[u8]) -> io::Result<Vec<u8>> {
             let (ip, server_name) = DOT_SERVERS[index];
             (
                 format!("DoT {ip}"),
-                query_dot(index, ip, server_name, &query),
+                query_dot(index, ip, server_name, &query).await,
             )
         } else {
             let (ip, server_name, path) = DOH_SERVERS[index - DOT_SERVERS.len()];
             (
                 format!("DoH {ip}"),
-                query_doh(index, ip, server_name, path, &query),
+                query_doh(index, ip, server_name, path, &query).await,
             )
         };
         match result {
@@ -387,93 +440,85 @@ fn exchange(template: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// Unified TLS connection pool for DoT (RFC 7858) and HTTP/1.1 Keep-Alive DoH.
+// Unified async TLS connection pool for DoT (RFC 7858) and Keep-Alive DoH.
 
-type TlsStream = StreamOwned<ClientConnection, TcpStream>;
-type TlsPool = Vec<Vec<(TlsStream, Instant)>>;
+type PooledTls = TlsStream<TcpStream>;
+type TlsPool = Vec<Vec<(PooledTls, Instant)>>;
 
 fn pool() -> &'static Mutex<TlsPool> {
     static POOL: OnceLock<Mutex<TlsPool>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new((0..SERVER_COUNT).map(|_| Vec::new()).collect()))
 }
 
-fn pool_take(index: usize) -> Option<TlsStream> {
-    let mut guard = lock(pool());
+fn pool_take(index: usize) -> Option<PooledTls> {
+    let mut guard = lock_mutex(pool());
+    let now = Instant::now();
     let idle = &mut guard[index];
     while let Some((stream, since)) = idle.pop() {
-        if since.elapsed() < POOL_MAX_IDLE {
+        if now.saturating_duration_since(since) < POOL_MAX_IDLE {
             return Some(stream);
         }
     }
     None
 }
 
-fn pool_put(index: usize, stream: TlsStream) {
-    let mut guard = lock(pool());
+fn pool_put(index: usize, stream: PooledTls) {
+    let mut guard = lock_mutex(pool());
+    let now = Instant::now();
+    for slot in guard.iter_mut() {
+        slot.retain(|(_, since)| now.saturating_duration_since(*since) < POOL_MAX_IDLE);
+    }
     let idle = &mut guard[index];
-    idle.retain(|(_, since)| since.elapsed() < POOL_MAX_IDLE);
     if idle.len() < POOL_MAX_PER_SERVER {
-        idle.push((stream, Instant::now()));
+        idle.push((stream, now));
     }
 }
 
-fn query_dot(index: usize, ip: &str, server_name: &str, query: &[u8]) -> io::Result<Vec<u8>> {
+async fn query_dot(index: usize, ip: &str, server_name: &str, query: &[u8]) -> io::Result<Vec<u8>> {
     if let Some(mut tls) = pool_take(index) {
-        if tls.sock.set_read_timeout(Some(REUSED_READ_TIMEOUT)).is_ok() {
-            if let Ok(response) = dot_exchange(&mut tls, query) {
-                if tls.sock.set_read_timeout(Some(DNS_TIMEOUT)).is_ok() {
-                    pool_put(index, tls);
-                }
-                return Ok(response);
-            }
+        if let Ok(Ok(response)) = timeout(REUSED_READ_TIMEOUT, dot_exchange(&mut tls, query)).await
+        {
+            pool_put(index, tls);
+            return Ok(response);
         }
         // The server closed the idle session; fall through to a new one.
     }
-    let mut tls = tls_connect(ip, DOT_PORT, server_name)?;
-    let response = dot_exchange(&mut tls, query)?;
+    let mut tls = tls_connect(ip, DOT_PORT, server_name).await?;
+    let response = timeout(DNS_TIMEOUT, dot_exchange(&mut tls, query))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "DoT query timed out"))??;
     pool_put(index, tls);
     Ok(response)
 }
 
-fn tls_connect(ip: &str, port: u16, server_name: &str) -> io::Result<TlsStream> {
-    let stream = connect_ip(ip, port)?;
+async fn tls_connect(ip: &str, port: u16, server_name: &str) -> io::Result<PooledTls> {
+    let address: IpAddr = ip
+        .parse()
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "resolver address is not an IP"))?;
     let name = ServerName::try_from(server_name.to_owned())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid DNS TLS server name"))?;
-    let connection = ClientConnection::new(tls_config(), name)
-        .map_err(|error| io::Error::other(format!("DNS TLS setup: {error}")))?;
-    let mut tls = StreamOwned::new(connection, stream);
-    complete_tls_handshake(&mut tls)?;
-    Ok(tls)
+    let connector = TlsConnector::from(tls_config());
+
+    timeout(DNS_TIMEOUT, async {
+        let stream = TcpStream::connect(SocketAddr::new(address, port)).await?;
+        let _ = stream.set_nodelay(true);
+        connector.connect(name, stream).await
+    })
+    .await
+    .map_err(|_| io::Error::new(ErrorKind::TimedOut, "DNS TLS connect timed out"))?
 }
 
-fn complete_tls_handshake(tls: &mut TlsStream) -> io::Result<()> {
-    while tls.conn.is_handshaking() {
-        match tls.conn.complete_io(&mut tls.sock) {
-            Ok((0, 0)) => {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "DNS TLS handshake closed",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn dot_exchange(tls: &mut TlsStream, query: &[u8]) -> io::Result<Vec<u8>> {
+async fn dot_exchange(tls: &mut PooledTls, query: &[u8]) -> io::Result<Vec<u8>> {
     let length = u16::try_from(query.len())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "DNS query is too large"))?;
     let mut request = Vec::with_capacity(2 + query.len());
     request.extend_from_slice(&length.to_be_bytes());
     request.extend_from_slice(query);
-    write_all_interrupt_safe(tls, &request)?;
-    flush_interrupt_safe(tls)?;
+    tls.write_all(&request).await?;
+    tls.flush().await?;
 
     let mut response_length = [0u8; 2];
-    read_exact_interrupt_safe(tls, &mut response_length)?;
+    tls.read_exact(&mut response_length).await?;
     let length = u16::from_be_bytes(response_length) as usize;
     if !(12..=MAX_DNS_PACKET).contains(&length) {
         return Err(io::Error::new(
@@ -482,7 +527,7 @@ fn dot_exchange(tls: &mut TlsStream, query: &[u8]) -> io::Result<Vec<u8>> {
         ));
     }
     let mut response = vec![0u8; length];
-    read_exact_interrupt_safe(tls, &mut response)?;
+    tls.read_exact(&mut response).await?;
     Ok(response)
 }
 
@@ -528,74 +573,7 @@ fn tls_config() -> Arc<ClientConfig> {
     }))
 }
 
-fn connect_ip(ip: &str, port: u16) -> io::Result<TcpStream> {
-    let address: IpAddr = ip
-        .parse()
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "resolver address is not an IP"))?;
-    let stream = TcpStream::connect_timeout(&SocketAddr::new(address, port), DNS_TIMEOUT)?;
-    stream.set_nonblocking(false)?;
-    let _ = stream.set_nodelay(true);
-    stream.set_read_timeout(Some(DNS_TIMEOUT))?;
-    stream.set_write_timeout(Some(DNS_TIMEOUT))?;
-    Ok(stream)
-}
-
-/// Write all bytes to a blocking stream. Only retries on `EINTR`;
-/// `WouldBlock`/`TimedOut` from `SO_SNDTIMEO` are returned immediately.
-fn write_all_interrupt_safe<W: Write>(writer: &mut W, data: &[u8]) -> io::Result<()> {
-    let mut offset = 0;
-    while offset < data.len() {
-        match writer.write(&data[offset..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::WriteZero,
-                    "DNS connection closed while writing",
-                ));
-            }
-            Ok(bytes) => offset += bytes,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn flush_interrupt_safe<W: Write>(writer: &mut W) -> io::Result<()> {
-    loop {
-        match writer.flush() {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn read_interrupt_safe<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match reader.read(buf) {
-            Ok(bytes) => return Ok(bytes),
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn read_exact_interrupt_safe<R: Read>(reader: &mut R, mut output: &mut [u8]) -> io::Result<()> {
-    while !output.is_empty() {
-        match read_interrupt_safe(reader, output)? {
-            0 => {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "DNS connection closed",
-                ));
-            }
-            bytes => output = &mut output[bytes..],
-        }
-    }
-    Ok(())
-}
-
-fn query_doh(
+async fn query_doh(
     index: usize,
     ip: &str,
     server_name: &str,
@@ -613,31 +591,33 @@ fn query_doh(
     request.extend_from_slice(query);
 
     if let Some(mut tls) = pool_take(index) {
-        if tls.sock.set_read_timeout(Some(REUSED_READ_TIMEOUT)).is_ok() {
-            if let Ok((response, reusable)) = doh_exchange(&mut tls, &request) {
-                if reusable && tls.sock.set_read_timeout(Some(DNS_TIMEOUT)).is_ok() {
-                    pool_put(index, tls);
-                }
-                return Ok(response);
+        if let Ok(Ok((response, reusable))) =
+            timeout(REUSED_READ_TIMEOUT, doh_exchange(&mut tls, &request)).await
+        {
+            if reusable {
+                pool_put(index, tls);
             }
+            return Ok(response);
         }
     }
 
-    let mut tls = tls_connect(ip, DOH_PORT, server_name)?;
-    let (response, reusable) = doh_exchange(&mut tls, &request)?;
+    let mut tls = tls_connect(ip, DOH_PORT, server_name).await?;
+    let (response, reusable) = timeout(DNS_TIMEOUT, doh_exchange(&mut tls, &request))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "DoH query timed out"))??;
     if reusable {
         pool_put(index, tls);
     }
     Ok(response)
 }
 
-fn doh_exchange(tls: &mut TlsStream, request: &[u8]) -> io::Result<(Vec<u8>, bool)> {
-    write_all_interrupt_safe(tls, request)?;
-    flush_interrupt_safe(tls)?;
-    read_doh_response(tls)
+async fn doh_exchange(tls: &mut PooledTls, request: &[u8]) -> io::Result<(Vec<u8>, bool)> {
+    tls.write_all(request).await?;
+    tls.flush().await?;
+    read_doh_response(tls).await
 }
 
-fn read_doh_response<R: Read>(reader: &mut R) -> io::Result<(Vec<u8>, bool)> {
+async fn read_doh_response<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<(Vec<u8>, bool)> {
     let mut data = Vec::new();
     let mut buffer = [0u8; 4096];
     let header_end = loop {
@@ -647,7 +627,7 @@ fn read_doh_response<R: Read>(reader: &mut R) -> io::Result<(Vec<u8>, bool)> {
                 "DoH headers are too large",
             ));
         }
-        let bytes = read_interrupt_safe(reader, &mut buffer)?;
+        let bytes = reader.read(&mut buffer).await?;
         if bytes == 0 {
             return Err(io::Error::new(
                 ErrorKind::UnexpectedEof,
@@ -706,7 +686,7 @@ fn read_doh_response<R: Read>(reader: &mut R) -> io::Result<(Vec<u8>, bool)> {
 
     let mut body = data[header_end..].to_vec();
     if chunked {
-        let (decoded, clean) = decode_chunked(reader, &mut body)?;
+        let (decoded, clean) = decode_chunked(reader, &mut body).await?;
         return Ok((decoded, keep_alive && clean));
     }
     if let Some(length) = content_length {
@@ -716,13 +696,13 @@ fn read_doh_response<R: Read>(reader: &mut R) -> io::Result<(Vec<u8>, bool)> {
                 "DoH response is too large",
             ));
         }
-        read_until(reader, &mut body, length)?;
+        read_until(reader, &mut body, length).await?;
         let clean = body.len() == length;
         body.truncate(length);
         return Ok((body, keep_alive && clean));
     }
     while body.len() <= MAX_DOH_BODY {
-        let bytes = read_interrupt_safe(reader, &mut buffer)?;
+        let bytes = reader.read(&mut buffer).await?;
         if bytes == 0 {
             return Ok((body, false));
         }
@@ -734,11 +714,15 @@ fn read_doh_response<R: Read>(reader: &mut R) -> io::Result<(Vec<u8>, bool)> {
     ))
 }
 
-fn read_until<R: Read>(reader: &mut R, data: &mut Vec<u8>, length: usize) -> io::Result<()> {
+async fn read_until<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    data: &mut Vec<u8>,
+    length: usize,
+) -> io::Result<()> {
     let mut buffer = [0u8; 4096];
     while data.len() < length {
         let to_read = (length - data.len()).min(buffer.len());
-        let bytes = read_interrupt_safe(reader, &mut buffer[..to_read])?;
+        let bytes = reader.read(&mut buffer[..to_read]).await?;
         if bytes == 0 {
             return Err(io::Error::new(
                 ErrorKind::UnexpectedEof,
@@ -750,14 +734,17 @@ fn read_until<R: Read>(reader: &mut R, data: &mut Vec<u8>, length: usize) -> io:
     Ok(())
 }
 
-fn decode_chunked<R: Read>(reader: &mut R, data: &mut Vec<u8>) -> io::Result<(Vec<u8>, bool)> {
+async fn decode_chunked<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    data: &mut Vec<u8>,
+) -> io::Result<(Vec<u8>, bool)> {
     let mut decoded = Vec::new();
     loop {
         let line_end = loop {
             if let Some(position) = data.windows(2).position(|window| window == b"\r\n") {
                 break position;
             }
-            read_more(reader, data)?;
+            read_more(reader, data).await?;
         };
         let size_line = std::str::from_utf8(&data[..line_end])
             .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid DoH chunk size"))?;
@@ -785,7 +772,7 @@ fn decode_chunked<R: Read>(reader: &mut R, data: &mut Vec<u8>) -> io::Result<(Ve
                     ));
                 }
                 let before = data.len();
-                read_more(reader, data)?;
+                read_more(reader, data).await?;
                 trailer_bytes = trailer_bytes.saturating_add(data.len().saturating_sub(before));
             }
             return Ok((decoded, data.is_empty()));
@@ -802,7 +789,7 @@ fn decode_chunked<R: Read>(reader: &mut R, data: &mut Vec<u8>) -> io::Result<(Ve
         let needed = size.checked_add(2).ok_or_else(|| {
             io::Error::new(ErrorKind::InvalidData, "DoH chunk size overflow")
         })?;
-        read_until(reader, data, needed)?;
+        read_until(reader, data, needed).await?;
         if data.len() < needed || &data[size..needed] != b"\r\n" {
             return Err(io::Error::new(ErrorKind::InvalidData, "invalid DoH chunk"));
         }
@@ -811,9 +798,9 @@ fn decode_chunked<R: Read>(reader: &mut R, data: &mut Vec<u8>) -> io::Result<(Ve
     }
 }
 
-fn read_more<R: Read>(reader: &mut R, data: &mut Vec<u8>) -> io::Result<()> {
+async fn read_more<R: AsyncRead + Unpin>(reader: &mut R, data: &mut Vec<u8>) -> io::Result<()> {
     let mut buffer = [0u8; 4096];
-    let bytes = read_interrupt_safe(reader, &mut buffer)?;
+    let bytes = reader.read(&mut buffer).await?;
     if bytes == 0 {
         return Err(io::Error::new(
             ErrorKind::UnexpectedEof,
@@ -988,6 +975,13 @@ mod tests {
     }
 
     #[test]
+    fn normalize_host_avoids_allocation_on_lowercase() {
+        assert!(matches!(normalize_host("example.com"), Cow::Borrowed("example.com")));
+        assert!(matches!(normalize_host("example.com."), Cow::Borrowed("example.com")));
+        assert!(matches!(normalize_host("Example.COM."), Cow::Owned(ref s) if s == "example.com"));
+    }
+
+    #[test]
     fn parses_compressed_a_answer() {
         let mut packet = vec![
             0x4f, 0x91, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
@@ -1006,43 +1000,34 @@ mod tests {
         assert!(nx.addresses.is_empty());
     }
 
-    #[test]
-    fn doh_parses_content_length_and_no_reason_phrase() {
+    #[tokio::test]
+    async fn doh_parses_content_length_and_no_reason_phrase() {
         let raw = b"HTTP/1.1 200\r\nContent-Length: 4\r\n\r\n\x01\x02\x03\x04";
-        let (body, reusable) = read_doh_response(&mut Cursor::new(&raw[..])).unwrap();
+        let (body, reusable) = read_doh_response(&mut Cursor::new(&raw[..])).await.unwrap();
         assert_eq!(body, b"\x01\x02\x03\x04");
         assert!(reusable);
 
         let closed = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi";
-        let (body, reusable) = read_doh_response(&mut Cursor::new(&closed[..])).unwrap();
+        let (body, reusable) = read_doh_response(&mut Cursor::new(&closed[..]))
+            .await
+            .unwrap();
         assert_eq!(body, b"hi");
         assert!(!reusable);
     }
 
-    #[test]
-    fn doh_decodes_chunked_with_extensions_and_rejects_oversized() {
+    #[tokio::test]
+    async fn doh_decodes_chunked_with_extensions_and_rejects_oversized() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
-        let (body, reusable) = read_doh_response(&mut Cursor::new(&raw[..])).unwrap();
+        let (body, reusable) = read_doh_response(&mut Cursor::new(&raw[..])).await.unwrap();
         assert_eq!(body, b"abcde");
         assert!(reusable);
 
         let oversized =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
-        let err = read_doh_response(&mut Cursor::new(&oversized[..])).unwrap_err();
+        let err = read_doh_response(&mut Cursor::new(&oversized[..]))
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn wouldblock_is_not_retried_forever() {
-        struct WouldBlockReader;
-        impl Read for WouldBlockReader {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::new(ErrorKind::WouldBlock, "timed out"))
-            }
-        }
-        let mut buf = [0u8; 4];
-        let err = read_exact_interrupt_safe(&mut WouldBlockReader, &mut buf).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::WouldBlock);
     }
 }
 
@@ -1077,58 +1062,53 @@ mod cache_tests {
         assert_eq!(answer.min_ttl, 45);
     }
 
-    #[test]
-    fn ip_literal_skips_dns() {
-        let result = Resolver.resolve("192.0.2.7", 80).unwrap();
+    #[tokio::test]
+    async fn ip_literal_skips_dns() {
+        let result = Resolver.resolve("192.0.2.7", 80).await.unwrap();
         assert_eq!(result, vec!["192.0.2.7:80".parse().unwrap()]);
     }
 
     #[test]
     fn cache_evicts_partially_instead_of_clearing_all() {
-        let mut cache = HashMap::new();
+        let mut map = HashMap::new();
         let now = Instant::now();
         let lookup: Lookup = Ok(Arc::new(vec!["1.2.3.4".parse().unwrap()]));
         for i in 0..CACHE_MAX_ENTRIES {
-            cache.insert(
+            let exp = now + Duration::from_secs(60 + i as u64);
+            map.insert(
                 format!("host-{i}.example"),
                 CacheEntry {
                     result: lookup.clone(),
-                    expires: now + Duration::from_secs(60 + i as u64),
+                    refresh_after: exp,
+                    expires: exp,
                 },
             );
         }
-        insert_cache(
-            &mut cache,
-            "new.example",
-            lookup,
-            now + Duration::from_secs(5000),
-            now,
-        );
-        assert!(cache.contains_key("new.example"));
-        assert!(cache.len() < CACHE_MAX_ENTRIES);
-        assert!(cache.len() > CACHE_MAX_ENTRIES / 2);
-        // Earliest-expiring entry was evicted while newest remained.
-        assert!(!cache.contains_key("host-0.example"));
-        assert!(cache.contains_key(&format!("host-{}.example", CACHE_MAX_ENTRIES - 1)));
+        let exp = now + Duration::from_secs(5000);
+        insert_cache(&mut map, "new.example", lookup, exp, exp, now);
+        assert!(map.contains_key("new.example"));
+        assert!(map.len() < CACHE_MAX_ENTRIES);
+        assert!(map.len() > CACHE_MAX_ENTRIES / 2);
+        assert!(!map.contains_key("host-0.example"));
+        assert!(map.contains_key(&format!("host-{}.example", CACHE_MAX_ENTRIES - 1)));
     }
 
-    #[test]
-    fn inflight_guard_wakes_waiters_on_drop_without_finish() {
-        let key = "panic-guard-test.invalid";
-        let pending = Arc::new(Pending::default());
+    #[tokio::test]
+    async fn inflight_guard_wakes_waiters_on_drop_without_finish() {
+        let key = "panic-guard-test.invalid".to_owned();
+        let (tx, mut rx) = watch::channel(None);
         {
-            let mut guard = lock(state());
-            guard.inflight.insert(key.to_owned(), Arc::clone(&pending));
+            let mut map = lock_mutex(inflight());
+            map.insert(key.clone(), rx.clone());
         }
         {
             let _guard = InflightGuard {
-                key,
-                pending: Arc::clone(&pending),
-                finished: false,
+                key: key.clone(),
+                tx: Some(tx),
             };
         }
-        assert!(!lock(state()).inflight.contains_key(key));
-        let done = lock(&pending.done);
+        assert!(!lock_mutex(inflight()).contains_key(&key));
+        let done = rx.wait_for(|v| v.is_some()).await.unwrap();
         assert!(done.is_some());
     }
 }
