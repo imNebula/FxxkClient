@@ -2,7 +2,7 @@
 name = "fxxk-client"
 version = "0.1.0"
 edition = "2021"
-description = "Local SOCKS5 proxy that fragments the first TLS ClientHello into multiple TLS records"
+description = "Local SOCKS5 proxy (TCP with TLS ClientHello fragmentation, and UDP ASSOCIATE)"
 license = "MIT"
 
 [profile.release]

@@ -16,14 +16,15 @@ use tokio::time::{sleep, timeout};
 
 mod dns;
 mod service;
+mod udp;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:1080";
-const MAX_CONNECT_HOST: usize = 255;
+pub(crate) const MAX_CONNECT_HOST: usize = 255;
 const MAX_CLIENT_HELLO: usize = 1024 * 1024;
 const TLS_RECORD_HEADER: usize = 5;
 const TLS_MAX_FRAGMENT: usize = 16_384;
 const DEFAULT_FRAGMENT_SIZE: usize = 100;
-const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -57,7 +58,7 @@ fn main() -> io::Result<()> {
 async fn run_server(options: Options) -> io::Result<()> {
     let listener = TcpListener::bind(options.listen).await?;
     eprintln!(
-        "SOCKS5 listening on {}; TLS ClientHello record fragment size: {} bytes; DNS: {}",
+        "SOCKS5 (TCP + UDP) listening on {}; TLS ClientHello record fragment size: {} bytes; DNS: {}",
         listener.local_addr()?,
         options.fragment_size,
         if options.system_dns {
@@ -298,25 +299,37 @@ impl<'a> HandshakeReader<'a> {
     }
 }
 
-async fn handle_client(mut client: TcpStream, options: &Options) -> io::Result<()> {
+enum SocksRequest {
+    Connect(Vec<SocketAddr>),
+    UdpAssociate,
+}
+
+enum ClientRequest {
+    Connect {
+        targets: Vec<SocketAddr>,
+        prefetched: Vec<u8>,
+    },
+    UdpAssociate,
+}
+
+pub(crate) async fn handle_client(mut client: TcpStream, options: &Options) -> io::Result<()> {
     let _ = client.set_nodelay(true);
 
-    let (targets, prefetched) = {
+    let request = {
         let mut reader = HandshakeReader::new(&mut client);
         timeout(DEFAULT_IO_TIMEOUT, socks5_handshake(&mut reader))
             .await
             .map_err(|_| io::Error::new(ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
 
-        let targets = match timeout(
+        let parsed = match timeout(
             DEFAULT_IO_TIMEOUT,
-            socks5_connect(&mut reader, options.system_dns),
+            socks5_read_request(&mut reader, options.system_dns),
         )
         .await
         {
-            Ok(Ok(targets)) => targets,
+            Ok(Ok(parsed)) => parsed,
             Ok(Err(failure)) => {
-                // Tell the client why instead of just closing the socket, so it
-                // can fall back quickly (e.g. QUIC -> TCP on 0x07).
+                // Tell the client why instead of just closing the socket.
                 let _ = socks5_failure(reader.stream, failure.reply_code).await;
                 return Err(failure.error);
             }
@@ -324,37 +337,59 @@ async fn handle_client(mut client: TcpStream, options: &Options) -> io::Result<(
                 let _ = socks5_failure(reader.stream, 0x04).await;
                 return Err(io::Error::new(
                     ErrorKind::TimedOut,
-                    "SOCKS5 connect request timed out",
+                    "SOCKS5 request timed out",
                 ));
             }
         };
 
-        let remaining = reader.remaining();
-        let prefetched = if remaining.is_empty() {
-            Vec::new()
-        } else {
-            remaining.to_vec()
-        };
-        (targets, prefetched)
-    };
-
-    let upstream = match connect_any(&targets).await {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            let _ = socks5_failure(&mut client, socks5_reply_code(&error)).await;
-            return Err(error);
+        match parsed {
+            SocksRequest::Connect(targets) => {
+                let remaining = reader.remaining();
+                let prefetched = if remaining.is_empty() {
+                    Vec::new()
+                } else {
+                    remaining.to_vec()
+                };
+                ClientRequest::Connect {
+                    targets,
+                    prefetched,
+                }
+            }
+            SocksRequest::UdpAssociate => ClientRequest::UdpAssociate,
         }
     };
-    let _ = upstream.set_nodelay(true);
 
-    timeout(
-        DEFAULT_IO_TIMEOUT,
-        socks5_success(&mut client, &upstream.local_addr()?),
-    )
-    .await
-    .map_err(|_| io::Error::new(ErrorKind::TimedOut, "SOCKS5 reply write timed out"))??;
+    match request {
+        ClientRequest::Connect {
+            targets,
+            prefetched,
+        } => {
+            let upstream = match connect_any(&targets).await {
+                Ok(upstream) => upstream,
+                Err(error) => {
+                    let _ = socks5_failure(&mut client, socks5_reply_code(&error)).await;
+                    return Err(error);
+                }
+            };
+            let _ = upstream.set_nodelay(true);
 
-    relay_with_fragmented_client_hello(client, upstream, options.fragment_size, prefetched).await
+            timeout(
+                DEFAULT_IO_TIMEOUT,
+                socks5_success(&mut client, &upstream.local_addr()?),
+            )
+            .await
+            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "SOCKS5 reply write timed out"))??;
+
+            relay_with_fragmented_client_hello(
+                client,
+                upstream,
+                options.fragment_size,
+                prefetched,
+            )
+            .await
+        }
+        ClientRequest::UdpAssociate => udp::handle_udp_associate(client).await,
+    }
 }
 
 async fn socks5_handshake(reader: &mut HandshakeReader<'_>) -> io::Result<()> {
@@ -400,7 +435,7 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn mark_ip_failed(ip: IpAddr) {
+pub(crate) fn mark_ip_failed(ip: IpAddr) {
     let mut map = lock_mutex(failed_ips());
     let now = Instant::now();
     if map.len() >= FAILED_IPS_MAX {
@@ -417,10 +452,31 @@ fn clear_ip_failed(ip: IpAddr) {
     map.remove(&ip);
 }
 
+/// Picks the first non-unspecified, non-penalized IP from `ips` in a single
+/// lock acquisition, falling back to the first non-unspecified IP if all are
+/// penalized.
+pub(crate) fn pick_healthy_ip(ips: &[IpAddr]) -> Option<IpAddr> {
+    let now = Instant::now();
+    let map = lock_mutex(failed_ips());
+    let mut fallback = None;
+    for &ip in ips {
+        if ip.is_unspecified() {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(ip);
+        }
+        if map.get(&ip).is_none_or(|until| *until <= now) {
+            return Some(ip);
+        }
+    }
+    fallback
+}
+
 /// Orders resolved addresses: healthy addresses first (interleaving address
 /// families per RFC 8305 when both IPv4 and IPv6 are present), followed by
 /// recently failed addresses.
-fn order_targets(targets: &[SocketAddr]) -> Vec<SocketAddr> {
+pub(crate) fn order_targets(targets: &[SocketAddr]) -> Vec<SocketAddr> {
     if targets.len() <= 1 {
         return targets.to_vec();
     }
@@ -565,7 +621,7 @@ async fn connect_any(targets: &[SocketAddr]) -> io::Result<TcpStream> {
         .unwrap_or_else(|| io::Error::new(ErrorKind::NotFound, "no address to connect to")))
 }
 
-fn socks5_reply_code(error: &io::Error) -> u8 {
+pub(crate) fn socks5_reply_code(error: &io::Error) -> u8 {
     match error.kind() {
         ErrorKind::NetworkUnreachable => 0x03, // network unreachable
         ErrorKind::HostUnreachable | ErrorKind::NotFound | ErrorKind::TimedOut => 0x04, // host unreachable
@@ -574,16 +630,16 @@ fn socks5_reply_code(error: &io::Error) -> u8 {
     }
 }
 
-async fn socks5_failure(stream: &mut TcpStream, code: u8) -> io::Result<()> {
+pub(crate) async fn socks5_failure(stream: &mut TcpStream, code: u8) -> io::Result<()> {
     stream
         .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await
 }
 
-async fn socks5_connect(
+async fn socks5_read_request(
     reader: &mut HandshakeReader<'_>,
     system_dns: bool,
-) -> Result<Vec<SocketAddr>, SocksFailure> {
+) -> Result<SocksRequest, SocksFailure> {
     reader.ensure(4).await.map_err(SocksFailure::from_io)?;
     let header = reader.take(4);
     let ver = header[0];
@@ -597,8 +653,8 @@ async fn socks5_connect(
             io::Error::new(ErrorKind::InvalidData, "unsupported SOCKS5 request"),
         ));
     }
-    if cmd != 0x01 {
-        // 0x02 BIND, 0x03 UDP ASSOCIATE: only CONNECT is implemented.
+    if cmd != 0x01 && cmd != 0x03 {
+        // 0x02 BIND and any unknown commands are not implemented.
         return Err(SocksFailure::new(
             0x07,
             io::Error::new(
@@ -612,17 +668,26 @@ async fn socks5_connect(
         0x01 => {
             reader.ensure(6).await.map_err(SocksFailure::from_io)?;
             let data = reader.take(6);
+            if cmd == 0x03 {
+                return Ok(SocksRequest::UdpAssociate);
+            }
             let ip = IpAddr::from([data[0], data[1], data[2], data[3]]);
             let port = u16::from_be_bytes([data[4], data[5]]);
-            Ok(vec![SocketAddr::new(ip, port)])
+            Ok(SocksRequest::Connect(vec![SocketAddr::new(ip, port)]))
         }
         0x04 => {
             reader.ensure(18).await.map_err(SocksFailure::from_io)?;
             let data = reader.take(18);
+            if cmd == 0x03 {
+                return Ok(SocksRequest::UdpAssociate);
+            }
             let mut address = [0u8; 16];
             address.copy_from_slice(&data[..16]);
             let port = u16::from_be_bytes([data[16], data[17]]);
-            Ok(vec![SocketAddr::new(IpAddr::from(address), port)])
+            Ok(SocksRequest::Connect(vec![SocketAddr::new(
+                IpAddr::from(address),
+                port,
+            )]))
         }
         0x03 => {
             reader.ensure(1).await.map_err(SocksFailure::from_io)?;
@@ -647,6 +712,11 @@ async fn socks5_connect(
                     io::Error::new(ErrorKind::InvalidInput, "SOCKS5 domain is not UTF-8"),
                 )
             })?;
+            if cmd == 0x03 {
+                // For UDP ASSOCIATE, DST.ADDR is only the client's local source
+                // hint, not a remote destination to resolve externally.
+                return Ok(SocksRequest::UdpAssociate);
+            }
             let addresses = dns::Resolver
                 .resolve(domain, port)
                 .await
@@ -665,7 +735,7 @@ async fn socks5_connect(
                     ),
                 ));
             }
-            Ok(addresses)
+            Ok(SocksRequest::Connect(addresses))
         }
         other => Err(SocksFailure::new(
             0x08,
@@ -677,7 +747,7 @@ async fn socks5_connect(
     }
 }
 
-async fn socks5_success(stream: &mut TcpStream, bind: &SocketAddr) -> io::Result<()> {
+pub(crate) async fn socks5_success(stream: &mut TcpStream, bind: &SocketAddr) -> io::Result<()> {
     let mut response = [0u8; 22];
     response[0] = 0x05;
     let len = match bind.ip() {
@@ -706,21 +776,21 @@ thread_local! {
     static RELAY_BUF_POOL: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
 }
 
-struct PooledBuf(Option<Box<[u8]>>);
+pub(crate) struct PooledBuf(Option<Box<[u8]>>);
 
 impl PooledBuf {
-    fn take() -> Self {
+    pub(crate) fn take() -> Self {
         let buf = RELAY_BUF_POOL
             .with(|pool| pool.borrow_mut().pop())
             .unwrap_or_else(|| vec![0u8; RELAY_BUFFER_SIZE].into_boxed_slice());
         Self(Some(buf))
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         self.0.as_deref().expect("buffer present")
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         self.0.as_deref_mut().expect("buffer present")
     }
 }
@@ -1963,12 +2033,12 @@ mod tests {
             }
         });
 
-        // 1. Unsupported command (UDP ASSOCIATE = 0x03) -> 0x07
+        // 1. Unsupported command (BIND = 0x02) -> 0x07
         let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
         c1.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut r = [0u8; 2];
         c1.read_exact(&mut r).await.unwrap();
-        c1.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        c1.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await
             .unwrap();
         let mut fail = [0u8; 10];

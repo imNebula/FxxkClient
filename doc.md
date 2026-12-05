@@ -1,19 +1,19 @@
 # fxxk-client
 
-一个最小的本机 SOCKS5 TCP 代理：连接建立后，只对首个 TLS `ClientHello` 做 TLS record 分片，再把其余数据双向转发。
+一个最小的本机 SOCKS5（TCP + UDP）代理：TCP 连接建立后，只对首个 TLS `ClientHello` 做 TLS record 分片，再把其余数据双向转发；UDP 通过标准 SOCKS5 `UDP ASSOCIATE` 进行透明双向中继。
 
 ## 特性
 
 - 仅监听 loopback 地址，默认 `127.0.0.1:1080`；拒绝绑定公网地址。
-- SOCKS5 `CONNECT`，仅支持无认证方式。
-- 默认把 ClientHello 握手负载切成每片 100 字节的多个 TLS record。
-- 只改变首个 ClientHello；后续 record 和双向数据保持原样。
-- 非 TLS TCP 连接直接透传。
-- SOCKS5 域名请求默认使用内置加密 DNS（带缓存与连接复用）：优先 DoT，失败后回退 DoH；也支持 `--dns system` 切换系统解析。
+- 支持 SOCKS5 `CONNECT`（TCP）与 `UDP ASSOCIATE`（UDP），仅支持无认证方式。
+- 默认把 TCP TLS ClientHello 握手负载切成每片 100 字节的多个 TLS record。
+- 只改变首个 ClientHello；后续 record 和双向数据保持原样；非 TLS TCP 连接直接透传。
+- UDP 中继 socket 仅绑定到与 TCP 控制连接一致的 loopback 地址，支持 IPv4、IPv6 及域名目标（`ATYP = 0x01 / 0x04 / 0x03`），并在 TCP 控制连接关闭时自动回收资源。
+- SOCKS5 TCP 与 UDP 域名请求默认共用内置加密 DNS（带缓存与连接复用）：优先 DoT，失败后回退 DoH；也支持 `--dns system` 切换系统解析。
 - DoT/DoH 服务器全部使用写死的公网 IP，避免启动解析器时再依赖系统 DNS。
-- 无配置文件、无远程管理；提供可选的 Linux `systemd` 服务管理子命令。
+- 无配置文件、无远程管理；提供可选的 Linux `systemd` / `OpenRC` 服务管理子命令。
 
-这是一个实验性传输层工具。TLS record 分片不保证任何服务商一定选择某条路径，也不覆盖 QUIC/UDP；请先用少量真实目标验证证书校验和业务请求是否正常。
+这是一个实验性传输层工具。TLS record 分片仅作用于 TCP，不保证任何服务商一定选择某条路径；UDP 报文（包括 QUIC）按原样透明中继不做负载修改，请先用少量真实目标验证证书校验和业务请求是否正常。
 
 ## 构建
 

@@ -199,7 +199,32 @@ fn insert_cache(
     );
 }
 
+#[derive(Debug)]
+pub enum CachedIps {
+    Literal(IpAddr),
+    Cached(Arc<Vec<IpAddr>>),
+}
+
 impl Resolver {
+    /// Synchronous fast-path DNS lookup for hot UDP forwarding.
+    ///
+    /// Returns `Some(Ok(..))` on literal IPs or positive encrypted-DNS cache
+    /// hits (triggering background SWR refresh if stale), `Some(Err(..))` on
+    /// cached negative answers, or `None` when an async lookup is required.
+    pub fn resolve_cached_ips(&self, host: &str) -> Option<io::Result<CachedIps>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Some(Ok(CachedIps::Literal(ip)));
+        }
+        if USE_SYSTEM_DNS.load(Ordering::Relaxed) {
+            return None;
+        }
+        let key = normalize_host(host);
+        lookup_cache_hit(key.as_ref()).map(|lookup| match lookup {
+            Ok(addresses) => Ok(CachedIps::Cached(addresses)),
+            Err((kind, message)) => Err(io::Error::new(kind, message)),
+        })
+    }
+
     pub async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         // Some SOCKS clients send a literal IP as a domain name.
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -231,7 +256,7 @@ fn normalize_host(host: &str) -> Cow<'_, str> {
     }
 }
 
-async fn cached_or_coalesced(key: &str) -> Lookup {
+fn lookup_cache_hit(key: &str) -> Option<Lookup> {
     // Fast path: concurrent read lock, zero heap allocation on hit.
     let now = Instant::now();
     let hit = {
@@ -251,6 +276,13 @@ async fn cached_or_coalesced(key: &str) -> Lookup {
             // refresh in the background without blocking the caller.
             let _ = start_or_join_inflight(key);
         }
+        return Some(result);
+    }
+    None
+}
+
+async fn cached_or_coalesced(key: &str) -> Lookup {
+    if let Some(result) = lookup_cache_hit(key) {
         return result;
     }
 
@@ -1121,4 +1153,114 @@ mod cache_tests {
         let done = rx.wait_for(|v| v.is_some()).await.unwrap();
         assert!(done.is_some());
     }
+
+    #[test]
+    fn resolve_cached_ips_handles_literals_hits_negative_and_misses() {
+        let lit = Resolver.resolve_cached_ips("127.0.0.1").unwrap().unwrap();
+        assert!(matches!(lit, CachedIps::Literal(ip) if ip == "127.0.0.1".parse::<IpAddr>().unwrap()));
+
+        let lit6 = Resolver.resolve_cached_ips("::1").unwrap().unwrap();
+        assert!(matches!(lit6, CachedIps::Literal(ip) if ip == "::1".parse::<IpAddr>().unwrap()));
+
+        let pos_host = "cached-ips-pos.invalid";
+        let neg_host = "cached-ips-neg.invalid";
+        let miss_host = "cached-ips-miss.invalid";
+        let now = Instant::now();
+        {
+            let mut map = write_cache();
+            map.insert(
+                pos_host.to_owned(),
+                CacheEntry {
+                    result: Ok(Arc::new(vec!["198.51.100.9".parse().unwrap()])),
+                    refresh_after: now + Duration::from_secs(300),
+                    expires: now + Duration::from_secs(600),
+                },
+            );
+            map.insert(
+                neg_host.to_owned(),
+                CacheEntry {
+                    result: Err((ErrorKind::NotFound, "NXDOMAIN".to_owned())),
+                    refresh_after: now + Duration::from_secs(300),
+                    expires: now + Duration::from_secs(300),
+                },
+            );
+        }
+
+        let hit = Resolver.resolve_cached_ips("Cached-IPs-Pos.Invalid.").unwrap().unwrap();
+        assert!(matches!(hit, CachedIps::Cached(ref ips) if ips.as_slice() == ["198.51.100.9".parse::<IpAddr>().unwrap()]));
+
+        let neg = Resolver.resolve_cached_ips(neg_host).unwrap().unwrap_err();
+        assert_eq!(neg.kind(), ErrorKind::NotFound);
+
+        assert!(Resolver.resolve_cached_ips(miss_host).is_none());
+
+        let mut map = write_cache();
+        map.remove(pos_host);
+        map.remove(neg_host);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestCacheGuard {
+    key: String,
+}
+
+#[cfg(test)]
+impl Drop for TestCacheGuard {
+    fn drop(&mut self) {
+        write_cache().remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_cache(host: &str, ips: Vec<IpAddr>) -> TestCacheGuard {
+    let key = normalize_host(host).into_owned();
+    let now = Instant::now();
+    write_cache().insert(
+        key.clone(),
+        CacheEntry {
+            result: Ok(Arc::new(ips)),
+            refresh_after: now + Duration::from_secs(300),
+            expires: now + Duration::from_secs(600),
+        },
+    );
+    TestCacheGuard { key }
+}
+
+#[cfg(test)]
+pub(crate) struct TestInflightHandle {
+    key: String,
+    tx: Option<watch::Sender<Option<Lookup>>>,
+}
+
+#[cfg(test)]
+impl TestInflightHandle {
+    pub(crate) fn complete(mut self, ips: Vec<IpAddr>) {
+        lock_mutex(inflight()).remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Ok(Arc::new(ips))));
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestInflightHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            lock_mutex(inflight()).remove(&self.key);
+            let _ = tx.send(Some(Err((
+                ErrorKind::NotFound,
+                "test inflight dropped".to_owned(),
+            ))));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_inflight(host: &str) -> TestInflightHandle {
+    let key = normalize_host(host).into_owned();
+    write_cache().remove(&key);
+    let (tx, rx) = watch::channel(None);
+    lock_mutex(inflight()).insert(key.clone(), rx);
+    TestInflightHandle { key, tx: Some(tx) }
 }
